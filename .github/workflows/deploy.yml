@@ -1,0 +1,99 @@
+# ---------------------------------------------------------------------------
+# Deploy na VM da OCI.
+#
+# Não é disparado por push aqui: quem chama é o CI de pixie-api, pixie-company
+# ou pixie-vendor, depois de publicar a imagem no OCIR. Cada chamada atualiza
+# UM serviço — é o que mantém os deploys independentes mesmo com um compose só.
+# ---------------------------------------------------------------------------
+
+name: deploy
+
+on:
+  repository_dispatch:
+    types: [deploy]
+  # Mesma coisa à mão: rollback para uma tag anterior, ou subir tudo.
+  workflow_dispatch:
+    inputs:
+      service:
+        description: Serviço a atualizar
+        required: true
+        type: choice
+        options: [api, company, vendor]
+      tag:
+        description: Tag da imagem (SHA curto)
+        required: true
+        type: string
+
+concurrency:
+  # Dois deploys simultâneos editariam o mesmo .env na VM. Enfileira em vez de
+  # cancelar: cancelar deixaria um deploy pela metade.
+  group: deploy-vm
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    environment: production
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Definir alvo
+        id: target
+        run: |
+          if [ "${{ github.event_name }}" = "repository_dispatch" ]; then
+            echo "service=${{ github.event.client_payload.service }}" >> "$GITHUB_OUTPUT"
+            echo "tag=${{ github.event.client_payload.tag }}" >> "$GITHUB_OUTPUT"
+          else
+            echo "service=${{ inputs.service }}" >> "$GITHUB_OUTPUT"
+            echo "tag=${{ inputs.tag }}" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Validar entrada
+        env:
+          SERVICE: ${{ steps.target.outputs.service }}
+          TAG: ${{ steps.target.outputs.tag }}
+        run: |
+          # A entrada vem de outro repositório e é interpolada num comando SSH.
+          # Sem esta checagem, um payload malicioso viraria execução na VM.
+          case "$SERVICE" in
+            api|company|vendor) ;;
+            *) echo "serviço inválido: $SERVICE" >&2; exit 1 ;;
+          esac
+          echo "$TAG" | grep -qE '^[A-Za-z0-9._-]{1,64}$' || {
+            echo "tag inválida: $TAG" >&2; exit 1; }
+
+      - name: Chave SSH
+        run: |
+          mkdir -p ~/.ssh
+          echo "${{ secrets.VM_SSH_KEY }}" > ~/.ssh/id_ed25519
+          chmod 600 ~/.ssh/id_ed25519
+          # Fixa a identidade do host: sem isto, um MITM entre o Actions e a
+          # OCI receberia a chave privada de deploy.
+          echo "${{ secrets.VM_SSH_KNOWN_HOSTS }}" > ~/.ssh/known_hosts
+
+      - name: Enviar compose e scripts
+        env:
+          VM: ${{ secrets.VM_USER }}@${{ secrets.VM_HOST }}
+        run: |
+          # O repositório é a fonte da verdade; a VM só recebe os arquivos.
+          scp -i ~/.ssh/id_ed25519 docker-compose.prod.yml Caddyfile "$VM:~/pixie/"
+          scp -i ~/.ssh/id_ed25519 scripts/deploy.sh "$VM:~/pixie/scripts/"
+          ssh -i ~/.ssh/id_ed25519 "$VM" 'chmod +x ~/pixie/scripts/deploy.sh'
+
+      - name: Atualizar serviço
+        env:
+          VM: ${{ secrets.VM_USER }}@${{ secrets.VM_HOST }}
+          SERVICE: ${{ steps.target.outputs.service }}
+          TAG: ${{ steps.target.outputs.tag }}
+        run: |
+          ssh -i ~/.ssh/id_ed25519 "$VM" \
+            "cd ~/pixie && ./scripts/deploy.sh '$SERVICE' '$TAG'"
+
+      - name: Resumo
+        if: always()
+        env:
+          SERVICE: ${{ steps.target.outputs.service }}
+          TAG: ${{ steps.target.outputs.tag }}
+        run: |
+          echo "### Deploy: \`$SERVICE\` → \`$TAG\`" >> "$GITHUB_STEP_SUMMARY"
+          echo "Resultado: **${{ job.status }}**" >> "$GITHUB_STEP_SUMMARY"

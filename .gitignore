@@ -1,0 +1,5 @@
+# Segredos de produção vivem só na VM, em ~/pixie/.env
+.env
+.env.local
+.DS_Store
+*.log

@@ -1,0 +1,44 @@
+# TLS automático via Let's Encrypt. O Caddy pede, renova e redireciona
+# HTTP→HTTPS sozinho; não há certificado para gerenciar à mão.
+{
+	email {$ACME_EMAIL}
+}
+
+# --- API ---------------------------------------------------------------------
+{$API_DOMAIN} {
+	reverse_proxy api:3000
+
+	# Sem isto o Fastify veria sempre o IP do Caddy, e o limite por IP do
+	# cadastro e do código de 6 dígitos protegeria todo mundo como se fosse
+	# um cliente só. Combina com TRUST_PROXY=1 na API.
+	header {
+		-Server
+	}
+}
+
+# --- Painel do dono ----------------------------------------------------------
+{$COMPANY_DOMAIN} {
+	reverse_proxy company:80
+	encode gzip
+
+	header {
+		Strict-Transport-Security "max-age=31536000; includeSubDomains"
+		X-Content-Type-Options "nosniff"
+		X-Frame-Options "DENY"
+		Referrer-Policy "strict-origin-when-cross-origin"
+		-Server
+	}
+}
+
+# --- PDV do vendedor ---------------------------------------------------------
+{$VENDOR_DOMAIN} {
+	reverse_proxy vendor:80
+	encode gzip
+
+	header {
+		Strict-Transport-Security "max-age=31536000; includeSubDomains"
+		X-Content-Type-Options "nosniff"
+		Referrer-Policy "strict-origin-when-cross-origin"
+		-Server
+	}
+}

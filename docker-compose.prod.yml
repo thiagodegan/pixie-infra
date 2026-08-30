@@ -1,0 +1,121 @@
+# ---------------------------------------------------------------------------
+# Pixie (PixFree) — produção na OCI.
+#
+# Diferente do compose de desenvolvimento: aqui nada é construído, só puxado do
+# registry. Cada serviço tem sua própria tag, gravada no .env da VM — é isso
+# que permite atualizar só o vendor sem reiniciar a API.
+#
+# Só o Caddy publica portas. Postgres e API não são alcançáveis de fora da rede
+# do compose.
+# ---------------------------------------------------------------------------
+
+name: pixie
+
+services:
+  db:
+    image: postgres:17-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+      POSTGRES_DB: ${POSTGRES_DB}
+      TZ: America/Sao_Paulo
+    volumes:
+      - pixie-db-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER} -d ${POSTGRES_DB}"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+    # Sem `ports`: o banco só existe dentro da rede do compose. Publicá-lo na
+    # VM seria expor o Postgres à internet — a OCI dá IP público à instância.
+
+  api:
+    image: ${REGISTRY}/${OCI_NAMESPACE}/pixie-api:${API_TAG}
+    restart: unless-stopped
+    depends_on:
+      db:
+        condition: service_healthy
+    environment:
+      NODE_ENV: production
+      TZ: America/Sao_Paulo
+      HOST: 0.0.0.0
+      PORT: 3000
+      DATABASE_URL: postgresql://${POSTGRES_USER}:${POSTGRES_PASSWORD}@db:5432/${POSTGRES_DB}?schema=public
+      JWT_SECRET: ${JWT_SECRET}
+      ENCRYPTION_KEY: ${ENCRYPTION_KEY}
+      ACCESS_CODE_PEPPER: ${ACCESS_CODE_PEPPER}
+      # HTTPS termina no Caddy, então o cookie de sessão pode (e deve) exigir TLS.
+      COOKIE_SECURE: "true"
+      # Exatamente 1 salto de proxy: o Caddy. Com "true" aqui, qualquer cliente
+      # forjaria X-Forwarded-For e escaparia dos limites por IP.
+      TRUST_PROXY: "1"
+      CORS_ORIGINS: https://${COMPANY_DOMAIN},https://${VENDOR_DOMAIN}
+      STATEMENT_PROVIDER: ${STATEMENT_PROVIDER:-simulated}
+      POLL_INTERVAL_MS: ${POLL_INTERVAL_MS:-2000}
+      CHARGE_TTL_SECONDS: ${CHARGE_TTL_SECONDS:-900}
+      INTER_BASE_URL: ${INTER_BASE_URL:-https://cdpj.partners.bancointer.com.br}
+      INTER_CLIENT_ID: ${INTER_CLIENT_ID:-}
+      INTER_CLIENT_SECRET: ${INTER_CLIENT_SECRET:-}
+      INTER_ACCOUNT: ${INTER_ACCOUNT:-}
+    expose:
+      - "3000"
+    healthcheck:
+      # O deploy espera este healthcheck ficar verde antes de dar por concluído.
+      test:
+        - CMD
+        - node
+        - -e
+        - "fetch('http://127.0.0.1:3000/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"
+      interval: 10s
+      timeout: 5s
+      retries: 6
+      start_period: 30s
+
+  company:
+    image: ${REGISTRY}/${OCI_NAMESPACE}/pixie-company:${COMPANY_TAG}
+    restart: unless-stopped
+    depends_on:
+      - api
+    environment:
+      # Escrita em /config.js no boot: a mesma imagem serve local e produção.
+      API_URL: https://${API_DOMAIN}
+    expose:
+      - "80"
+
+  vendor:
+    image: ${REGISTRY}/${OCI_NAMESPACE}/pixie-vendor:${VENDOR_TAG}
+    restart: unless-stopped
+    depends_on:
+      - api
+    environment:
+      API_URL: https://${API_DOMAIN}
+    expose:
+      - "80"
+
+  caddy:
+    image: caddy:2-alpine
+    restart: unless-stopped
+    depends_on:
+      - api
+      - company
+      - vendor
+    environment:
+      API_DOMAIN: ${API_DOMAIN}
+      COMPANY_DOMAIN: ${COMPANY_DOMAIN}
+      VENDOR_DOMAIN: ${VENDOR_DOMAIN}
+      ACME_EMAIL: ${ACME_EMAIL}
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      # Os certificados vivem aqui. Perder este volume = pedir tudo de novo ao
+      # Let's Encrypt, que tem limite de emissões por semana.
+      - caddy-data:/data
+      - caddy-config:/config
+
+volumes:
+  pixie-db-data:
+  caddy-data:
+  caddy-config:
